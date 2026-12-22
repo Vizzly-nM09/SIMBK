@@ -61,12 +61,12 @@ Semua 21 tabel wajib memiliki:
 ```mermaid
 erDiagram
     roles ||--o{ users : "fk_users_roles (RESTRICT)"
-    genders ||--o{ teachers : "fk_teachers_genders (RESTRICT)"
-    users ||--o| teachers : "fk_teachers_users (RESTRICT)"
-    genders ||--o{ students : "fk_students_genders (RESTRICT)"
-    users ||--o| students : "fk_students_users (RESTRICT)"
+    genders |o--o{ teachers : "fk_teachers_genders (RESTRICT)"
+    users |o--o| teachers : "fk_teachers_users (RESTRICT)"
+    genders |o--o{ students : "fk_students_genders (RESTRICT)"
+    users |o--o| students : "fk_students_users (RESTRICT)"
     academic_years ||--o{ classrooms : "fk_classrooms_academic_years (RESTRICT)"
-    teachers ||--o{ classrooms : "fk_classrooms_teachers (SET NULL)"
+    teachers |o--o{ classrooms : "fk_classrooms_teachers (SET NULL)"
     students ||--o{ student_class_histories : "fk_class_histories_students (RESTRICT)"
     classrooms ||--o{ student_class_histories : "fk_class_histories_classrooms (RESTRICT)"
 ```

@@ -14,12 +14,12 @@ Folder ini menyimpan referensi tunggal skema database SIMBK (konversi dari `docu
 ```mermaid
 erDiagram
     roles ||--o{ users : "fk_users_roles (RESTRICT)"
-    genders ||--o{ teachers : "fk_teachers_genders (RESTRICT)"
-    users ||--o| teachers : "fk_teachers_users (RESTRICT)"
-    genders ||--o{ students : "fk_students_genders (RESTRICT)"
-    users ||--o| students : "fk_students_users (RESTRICT)"
+    genders |o--o{ teachers : "fk_teachers_genders (RESTRICT)"
+    users |o--o| teachers : "fk_teachers_users (RESTRICT)"
+    genders |o--o{ students : "fk_students_genders (RESTRICT)"
+    users |o--o| students : "fk_students_users (RESTRICT)"
     academic_years ||--o{ classrooms : "fk_classrooms_academic_years (RESTRICT)"
-    teachers ||--o{ classrooms : "fk_classrooms_teachers (SET NULL)"
+    teachers |o--o{ classrooms : "fk_classrooms_teachers (SET NULL)"
     students ||--o{ student_class_histories : "fk_class_histories_students (RESTRICT)"
     classrooms ||--o{ student_class_histories : "fk_class_histories_classrooms (RESTRICT)"
 ```
@@ -32,32 +32,32 @@ erDiagram
 erDiagram
     students ||--o{ counseling_cases : "fk_cases_students (RESTRICT)"
     teachers ||--o{ counseling_cases : "fk_cases_counselor (RESTRICT)"
-    users ||--o{ counseling_cases : "fk_cases_reported_by (SET NULL)"
+    users |o--o{ counseling_cases : "fk_cases_reported_by (SET NULL)"
     counseling_categories ||--o{ counseling_cases : "fk_cases_categories (RESTRICT)"
     case_statuses ||--o{ counseling_cases : "fk_cases_statuses (RESTRICT)"
     case_priorities ||--o{ counseling_cases : "fk_cases_priorities (RESTRICT)"
-    referral_sources ||--o{ counseling_cases : "fk_cases_referral (SET NULL)"
+    referral_sources |o--o{ counseling_cases : "fk_cases_referral (SET NULL)"
 
     students ||--o{ counseling_appointments : "fk_appointments_students (RESTRICT)"
     teachers ||--o{ counseling_appointments : "fk_appointments_counselors (RESTRICT)"
-    counseling_cases ||--o{ counseling_appointments : "fk_appointments_cases (SET NULL)"
+    counseling_cases |o--o{ counseling_appointments : "fk_appointments_cases (SET NULL)"
     case_statuses ||--o{ counseling_appointments : "fk_appointments_status (RESTRICT)"
 
     counseling_cases ||--o{ counseling_sessions : "fk_sessions_cases (RESTRICT)"
     teachers ||--o{ counseling_sessions : "fk_sessions_counselors (RESTRICT)"
     counseling_methods ||--o{ counseling_sessions : "fk_sessions_methods (RESTRICT)"
-    session_outcomes ||--o{ counseling_sessions : "fk_sessions_outcomes (SET NULL)"
+    session_outcomes |o--o{ counseling_sessions : "fk_sessions_outcomes (SET NULL)"
 
     counseling_cases ||--o{ counseling_notes : "fk_notes_cases (RESTRICT)"
-    counseling_sessions ||--o{ counseling_notes : "fk_notes_sessions (SET NULL)"
+    counseling_sessions |o--o{ counseling_notes : "fk_notes_sessions (SET NULL)"
     teachers ||--o{ counseling_notes : "fk_notes_counselors (RESTRICT)"
 
     counseling_cases ||--o{ counseling_followups : "fk_followups_cases (RESTRICT)"
-    counseling_sessions ||--o{ counseling_followups : "fk_followups_sessions (SET NULL)"
+    counseling_sessions |o--o{ counseling_followups : "fk_followups_sessions (SET NULL)"
     teachers ||--o{ counseling_followups : "fk_followups_counselors (RESTRICT)"
 
     counseling_cases ||--o{ counseling_attachments : "fk_attachments_cases (RESTRICT)"
-    counseling_sessions ||--o{ counseling_attachments : "fk_attachments_sessions (SET NULL)"
+    counseling_sessions |o--o{ counseling_attachments : "fk_attachments_sessions (SET NULL)"
     users ||--o{ counseling_attachments : "fk_attachments_users (RESTRICT)"
 
     users ||--o{ notifications : "fk_notifications_users (RESTRICT)"
