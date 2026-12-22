@@ -11,29 +11,49 @@ dotenv.config({
 
 const BCRYPT_SALT_ROUNDS = 12;
 
-function resolveAdminSeedConfig() {
-  const nodeEnv = process.env.NODE_ENV || 'development';
-  const name = (process.env.SEED_ADMIN_NAME || 'Super Admin SIMBK').trim();
-  const username = (process.env.SEED_ADMIN_USERNAME || 'admin')
-    .trim()
-    .toLowerCase();
-  const email = (process.env.SEED_ADMIN_EMAIL || 'admin@simbk.local')
-    .trim()
-    .toLowerCase();
-  const rawPassword = process.env.SEED_ADMIN_PASSWORD;
+function readOptionalEnv(key, fallback) {
+  const trimmed = (process.env[key] ?? '').trim();
+  return trimmed.length > 0 ? trimmed : fallback;
+}
 
-  if (nodeEnv === 'production' && (!rawPassword || rawPassword.trim().length < 8)) {
+function resolveAdminSeedConfig() {
+  const name = readOptionalEnv('SEED_ADMIN_NAME', 'Super Admin SIMBK');
+  const username = readOptionalEnv('SEED_ADMIN_USERNAME', 'admin').toLowerCase();
+  const email = readOptionalEnv(
+    'SEED_ADMIN_EMAIL',
+    'admin@simbk.local',
+  ).toLowerCase();
+  const rawPassword = process.env.SEED_ADMIN_PASSWORD ?? '';
+  const trimmedPassword = rawPassword.trim();
+
+  if (trimmedPassword.length < 8) {
     throw new Error(
-      'SEED_ADMIN_PASSWORD (minimum 8 characters) must be set when NODE_ENV=production',
+      'SEED_ADMIN_PASSWORD is required and must be at least 8 non-whitespace characters.',
     );
   }
 
-  const plainPassword =
-    rawPassword && rawPassword.trim().length > 0
-      ? rawPassword
-      : 'AdminSimbk#2026';
+  if (rawPassword !== trimmedPassword) {
+    throw new Error(
+      'SEED_ADMIN_PASSWORD must not contain leading or trailing whitespace.',
+    );
+  }
 
-  return { name, username, email, plainPassword };
+  if (!/^[a-z0-9._-]{3,50}$/.test(username)) {
+    throw new Error(
+      'SEED_ADMIN_USERNAME must be 3-50 characters containing only lowercase letters, digits, dots, underscores, or hyphens.',
+    );
+  }
+
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new Error('SEED_ADMIN_EMAIL must be a valid email address.');
+  }
+
+  return {
+    name,
+    username,
+    email,
+    plainPassword: trimmedPassword,
+  };
 }
 
 /** @type {import('sequelize-cli').Migration} */
@@ -85,9 +105,10 @@ module.exports = {
   },
 
   async down(queryInterface) {
-    const username = (process.env.SEED_ADMIN_USERNAME || 'admin')
-      .trim()
-      .toLowerCase();
+    const username = readOptionalEnv(
+      'SEED_ADMIN_USERNAME',
+      'admin',
+    ).toLowerCase();
 
     await queryInterface.sequelize.transaction(async (transaction) => {
       await queryInterface.sequelize.query(
