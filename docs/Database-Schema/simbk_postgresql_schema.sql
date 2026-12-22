@@ -7,6 +7,7 @@
 --   - MySQL BIGINT UNSIGNED -> BIGINT (with CHECK >= 0 on file_size)
 --   - MySQL TINYINT(1)      -> BOOLEAN NOT NULL DEFAULT FALSE/TRUE (intentional NOT NULL tightening vs MWB on 5 boolean cols)
 --   - MySQL TIMESTAMP       -> TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP + trigger for ON UPDATE CURRENT_TIMESTAMP (intentional NOT NULL tightening vs MWB on create_at/update_at)
+--   - MySQL utf8mb4_0900_ai_ci -> PostgreSQL default collation is case-sensitive; users(username, email) use functional LOWER(...) partial unique indexes + app-level trim/lowercase normalization
 --   - Unique indexes scoped with WHERE delete_at IS NULL for soft-delete safety
 -- =============================================================================
 
@@ -161,8 +162,8 @@ CREATE TABLE users (
   delete_at TIMESTAMPTZ,
   CONSTRAINT fk_users_roles FOREIGN KEY (role_id) REFERENCES roles (id) ON UPDATE CASCADE ON DELETE RESTRICT
 );
-CREATE UNIQUE INDEX uq_users_username ON users (username) WHERE delete_at IS NULL;
-CREATE UNIQUE INDEX uq_users_email ON users (email) WHERE delete_at IS NULL;
+CREATE UNIQUE INDEX uq_users_username ON users (LOWER(username)) WHERE delete_at IS NULL;
+CREATE UNIQUE INDEX uq_users_email ON users (LOWER(email)) WHERE delete_at IS NULL;
 CREATE INDEX idx_fk_users_roles ON users (role_id);
 CREATE TRIGGER trg_users_set_update_at
 BEFORE UPDATE ON users
