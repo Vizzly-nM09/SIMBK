@@ -21,14 +21,14 @@ Jika `users.email` atau `students.nis` diberi `UNIQUE` biasa, lalu user tersebut
 **Solusi PostgreSQL (Partial Unique Index):**
 ```sql
 CREATE UNIQUE INDEX uq_users_email
-ON users (email)
+ON users (LOWER(email))
 WHERE delete_at IS NULL;
 
 CREATE UNIQUE INDEX uq_students_nis
 ON students (nis)
 WHERE delete_at IS NULL;
 ```
-Fitur *Partial Index* ini adalah salah satu keunggulan besar PostgreSQL dibanding MySQL.
+Fitur *Partial Index* (dikombinasikan dengan *Functional Index* `LOWER(...)` pada `users.username` & `users.email` untuk menjaga sifat *case-insensitive* layaknya MySQL `utf8mb4_0900_ai_ci`) adalah salah satu keunggulan besar PostgreSQL.
 > **Catatan penting Sequelize + PostgreSQL:** Karena unique index bersifat partial (`WHERE delete_at IS NULL`), jadikan **migration** sebagai *single source of truth* (jangan pasang `unique: true` di model dan hindari `Model.upsert()`). Selain itu, `soft delete` (`UPDATE delete_at`) tidak memicu `ON DELETE RESTRICT`, sehingga validasi integritas sebelum arsip wajib dijalankan di Service layer.
 
 ---
@@ -54,7 +54,24 @@ Semua 21 tabel wajib memiliki:
 9. **`session_outcomes`**: `name VARCHAR(100)`, `description TEXT` *(seed: `Observasi Awal`, `Membaik`, `Perlu Sesi Lanjutan`, `Rujuk Psikolog / Pihak Ahli`, `Tuntas`)*
 
 ### B. Master / Core Entity Tables (5 Tabel)
-10. **`users`**: `role_id FK(roles)`, `name VARCHAR(150)`, `username VARCHAR(50) UNIQUE(active)`, `email VARCHAR(150) UNIQUE(active)`, `password VARCHAR(255)`, `phone VARCHAR(20)`, `is_active BOOLEAN NOT NULL DEFAULT TRUE`
+*(Visualisasi lengkap relasi ERD tersedia di [Database-Schema/README.md](./Database-Schema/README.md))*
+
+![ERD Batch 1 & Batch 2](./Database-Schema/erd-batch1-batch2.png)
+
+```mermaid
+erDiagram
+    roles ||--o{ users : "fk_users_roles (RESTRICT)"
+    genders |o--o{ teachers : "fk_teachers_genders (RESTRICT)"
+    users |o--o| teachers : "fk_teachers_users (RESTRICT)"
+    genders |o--o{ students : "fk_students_genders (RESTRICT)"
+    users |o--o| students : "fk_students_users (RESTRICT)"
+    academic_years ||--o{ classrooms : "fk_classrooms_academic_years (RESTRICT)"
+    teachers |o--o{ classrooms : "fk_classrooms_teachers (SET NULL)"
+    students ||--o{ student_class_histories : "fk_class_histories_students (RESTRICT)"
+    classrooms ||--o{ student_class_histories : "fk_class_histories_classrooms (RESTRICT)"
+```
+
+10. **`users`**: `role_id FK(roles)`, `name VARCHAR(150)`, `username VARCHAR(50) UNIQUE(LOWER, active)`, `email VARCHAR(150) UNIQUE(LOWER, active)`, `password VARCHAR(255)`, `phone VARCHAR(20)`, `is_active BOOLEAN NOT NULL DEFAULT TRUE`
 11. **`teachers`**: `user_id FK(users) UNIQUE(active)`, `nip VARCHAR(30) UNIQUE(active)`, `name VARCHAR(150)`, `gender_id FK(genders)`, `phone VARCHAR(20)`, `address TEXT`, `specialization VARCHAR(150)`
 12. **`students`**: `user_id FK(users) UNIQUE(active)`, `nis VARCHAR(30) UNIQUE(active)`, `nisn VARCHAR(30) UNIQUE(active)`, `name VARCHAR(150)`, `gender_id FK(genders)`, `birth_place VARCHAR(100)`, `birth_date DATE`, `phone VARCHAR(20)`, `address TEXT`, `parent_name VARCHAR(150)`, `parent_phone VARCHAR(20)`, `parent_address TEXT`
 13. **`classrooms`**: `name VARCHAR(50)`, `grade_level VARCHAR(20)`, `academic_year_id FK(academic_years)`, `homeroom_teacher_id FK(teachers)`, `description TEXT` *(partial unique `(name, academic_year_id)`)*
