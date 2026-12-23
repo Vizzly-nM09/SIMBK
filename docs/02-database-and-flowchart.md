@@ -103,56 +103,65 @@ PostgreSQL **tidak otomatis** membuat index pada kolom *Foreign Key*. Skema dasa
 ---
 
 ## 3. System Flowcharts (Alur Bisnis Utama)
+*(Detail endpoint, matriks RBAC, state machine status, dan aturan anti-spam selengkapnya ada di [05-api-contract.md](./05-api-contract.md).)*
 
-### Flowchart 1: Autentikasi & Otorisasi (RBAC + Refresh Token)
+### Flowchart 1: Autentikasi, Otorisasi & Refresh Token Rotation (RBAC + `refresh_tokens`)
 ```mermaid
 flowchart TD
-    A[User submit Email/Username & Password] --> B{Validasi Zod di Backend}
-    B -- Tidak Valid --> B1[Return 400 Validation Error]
-    B -- Valid --> C[Cari User WHERE delete_at IS NULL]
-    C --> D{User ditemukan & is_active = true?}
-    D -- Tidak --> D1[Return 401 Invalid Credentials]
-    D -- Ya --> E{Verify Password Hash}
+    A["User submit Email/Username & Password"] --> B{"Validasi Zod & Auth Rate Limit"}
+    B -- "Tidak Valid / Limit" --> B1["Return 400 Validation / 429 Too Many Requests"]
+    B -- Valid --> C["Cari User WHERE delete_at IS NULL"]
+    C --> D{"User ditemukan & is_active = true?"}
+    D -- Tidak --> D1["Return 401 Invalid Credentials"]
+    D -- Ya --> E{"Verify Password Hash bcryptjs"}
     E -- Salah --> D1
-    E -- Benar --> F[Generate Access Token 15m + Refresh Token 7d]
-    F --> G[Set Refresh Token di HttpOnly Secure Cookie]
-    G --> H[Return Access Token + User Role Profile]
-    H --> I[Request ke Protected Endpoint]
-    I --> J{Cek JWT Valid?}
-    J -- Expired --> K[Frontend panggil /auth/refresh]
-    K -- Refresh Valid --> F
-    K -- Refresh Invalid --> L[Redirect ke /login]
-    J -- Valid --> M{Cek Role & Resource Ownership}
-    M -- Ditolak --> M1[Return 403 Forbidden]
-    M -- Diizinkan --> N[Eksekusi Controller & Service]
+    E -- Benar --> F["Generate Access Token 15m + Refresh Token 7d"]
+    F --> F2["Simpan SHA-256 token_hash & family_id di refresh_tokens"]
+    F2 --> G["Set Refresh Token di HttpOnly Secure Cookie"]
+    G --> H["Return Access Token + User Role Profile"]
+    H --> I["Request ke Protected Endpoint"]
+    I --> J{"Cek Access JWT Valid?"}
+    J -- Expired --> K["Frontend panggil POST /auth/refresh"]
+    K --> K1{"Kunci users FOR SHARE lalu refresh_tokens FOR UPDATE"}
+    K1 -- "Rotasi paralel <= 10 detik" --> K4["Return 401 TOKEN_ROTATED tanpa mencabut family_id"]
+    K1 -- "Revoked / Reuse > 10 detik" --> K2["Revoke seluruh family_id, Return 401 TOKEN_REUSE_DETECTED"]
+    K1 -- "Tidak ada / Expired / User non-aktif" --> L["Hapus cookie, Return 401 REFRESH_TOKEN_EXPIRED / UNAUTHORIZED -> Redirect ke /login"]
+    K1 -- "Aktif & User Valid" --> K3["Revoke token lama + Rotate token baru"]
+    K3 --> G
+    J -- Valid --> M{"Cek Role & Resource Ownership Anti-IDOR"}
+    M -- Ditolak --> M1["Return 403 Forbidden"]
+    M -- Diizinkan --> N["Eksekusi Controller & Service"]
 ```
 
-### Flowchart 2: Siklus Hidup Kasus Konseling (End-to-End BK Workflow)
+### Flowchart 2: Siklus Hidup Kasus Konseling (End-to-End BK Workflow + Anti-Spam)
+*(Catatan: diagram berikut menggambarkan alur bisnis / user journey operasional BK; pada level API, pembuatan kasus `POST /cases` dan pembuatan janji temu `POST /appointments` adalah dua transaksi terpisah yang masing-masing dilindungi anti-spam & validasi sendiri.)*
 ```mermaid
 flowchart TD
-    Start([Laporan Masuk: Siswa / Wali Kelas / Guru / Orang Tua]) --> CreateCase[Guru BK / Pelapor buat Kasus Baru]
-    CreateCase --> GenNum[Generate case_number unik & Status: OPEN]
-    GenNum --> NotifyAssign[Buat Notification ke Guru BK ditugaskan]
-    NotifyAssign --> Schedule[Buat Janji Temu: counseling_appointments]
-    Schedule --> Overlap{Jadwal Bentrok?}
-    Overlap -- Ya --> Err409[Return 409 Conflict: Pilih slot lain]
+    Start(["Laporan Masuk: Wali Kelas / Guru BK / Admin"]) --> AntiSpam{"Lapis Anti-Spam: Rate Limit, Idempotency-Key & Deduplication"}
+    AntiSpam -- "Limit / Duplikat" --> ErrSpam["Return 429 / 409 DUPLICATE_CASE_REPORT atau replay hasil Idempotency"]
+    AntiSpam -- Lolos --> CreateCase["Simpan Kasus Baru"]
+    CreateCase --> GenNum["Generate case_number BK-YYYY-XXXX & Status: OPEN"]
+    GenNum --> NotifyAssign["Buat Notification ke Guru BK ditugaskan"]
+    NotifyAssign --> Schedule["Buat Janji Temu: counseling_appointments"]
+    Schedule --> Overlap{"Jadwal Bentrok?"}
+    Overlap -- Ya --> Err409["Return 409 SCHEDULE_CONFLICT: Pilih slot lain"]
     Err409 --> Schedule
-    Overlap -- Tidak --> ConfirmApp[Konfirmasi Jadwal & Notifikasi ke Siswa]
-    ConfirmApp --> Session[Pelaksanaan Sesi: counseling_sessions]
-    Session --> UpdateStatus[Status Kasus -> IN_PROGRESS]
-    UpdateStatus --> Docs[Catat counseling_notes & Upload counseling_attachments]
-    Docs --> ConfCheck{Catatan Rahasia?}
-    ConfCheck -- Ya --> LockNote[Set is_confidential = true: Akses eksklusif Konselor]
-    ConfCheck -- Tidak --> NormalNote[Dapat dibaca pihak berwenang]
-    LockNote --> FollowUpDecision{Perlu Tindak Lanjut?}
+    Overlap -- Tidak --> ConfirmApp["Konfirmasi Jadwal & Notifikasi ke Siswa"]
+    ConfirmApp --> Session["Pelaksanaan Sesi: counseling_sessions"]
+    Session --> UpdateStatus["Status Kasus menjadi IN_PROGRESS"]
+    UpdateStatus --> Docs["Catat counseling_notes & Upload counseling_attachments"]
+    Docs --> ConfCheck{"Catatan Rahasia?"}
+    ConfCheck -- Ya --> LockNote["Set is_confidential = true: Akses Konselor & Policy Admin; Masked di UI"]
+    ConfCheck -- Tidak --> NormalNote["Dapat dibaca pihak berwenang sesuai scope kelas"]
+    LockNote --> FollowUpDecision{"Perlu Tindak Lanjut?"}
     NormalNote --> FollowUpDecision
-    FollowUpDecision -- Ya --> CreateFU[Buat counseling_followups & Set next_followup_date]
-    CreateFU --> Monitoring[Status Kasus -> MONITORING]
-    Monitoring --> Eval{Evaluasi Selesai & Kasus Tuntas?}
+    FollowUpDecision -- Ya --> CreateFU["Buat counseling_followups & Set next_followup_date"]
+    CreateFU --> Monitoring["Status Kasus menjadi MONITORING"]
+    Monitoring --> Eval{"Evaluasi Selesai & Kasus Tuntas?"}
     Eval -- Belum --> Schedule
     Eval -- Ya --> Resolve
-    FollowUpDecision -- Tidak, Tuntas --> Resolve[Status Kasus -> RESOLVED, isi resolution_date]
-    Resolve --> Report([Masuk Rekap & Laporan Perkembangan Siswa])
+    FollowUpDecision -- "Tidak, Tuntas" --> Resolve["Status Kasus menjadi RESOLVED, isi resolution_date"]
+    Resolve --> Report(["Masuk Rekap & Laporan Perkembangan Siswa"])
 ```
 
 ### Flowchart 3: Aturan Soft Delete & Integritas Data
