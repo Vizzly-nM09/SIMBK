@@ -47,7 +47,7 @@ Semua 21 tabel wajib memiliki:
 2. **`genders`**: `name VARCHAR(30)`, `description VARCHAR(100)` *(seed: `Laki-laki`, `Perempuan`)*
 3. **`academic_years`**: `name VARCHAR(20)`, `start_date DATE`, `end_date DATE`, `is_active BOOLEAN NOT NULL DEFAULT FALSE`
 4. **`counseling_categories`**: `name VARCHAR(100)`, `description TEXT` *(seed: `Akademik`, `Pribadi`, `Sosial`, `Karir`, `Kedisiplinan`)*
-5. **`case_statuses`**: `name VARCHAR(50)`, `description VARCHAR(255)` *(seed: `OPEN`, `IN_PROGRESS`, `MONITORING`, `RESOLVED`, `CLOSED`)*
+5. **`case_statuses`**: `name VARCHAR(50)`, `description VARCHAR(255)` *(seed Kasus: `OPEN`, `IN_PROGRESS`, `MONITORING`, `RESOLVED`, `CLOSED`; seed Janji Temu Batch 3: `SCHEDULED`, `CONFIRMED`, `CANCELLED`, `COMPLETED`)*
 6. **`case_priorities`**: `name VARCHAR(50)`, `level INTEGER`, `description VARCHAR(255)` *(seed: `LOW=1`, `MEDIUM=2`, `HIGH=3`, `URGENT=4`)*
 7. **`referral_sources`**: `name VARCHAR(100)`, `description VARCHAR(255)` *(seed: `Mandiri (Siswa)`, `Wali Kelas`, `Guru Mata Pelajaran`, `Orang Tua / Wali`, `Pihak Sekolah / Kesiswaan`)*
 8. **`counseling_methods`**: `name VARCHAR(100)`, `description TEXT` *(seed: `Tatap Muka Individu`, `Konseling Kelompok`, `Mediasi`, `Home Visit`, `Konseling Daring`)*
@@ -78,21 +78,27 @@ erDiagram
 14. **`student_class_histories`**: `student_id FK(students)`, `classroom_id FK(classrooms)`, `start_date DATE`, `end_date DATE`, `notes TEXT`
 
 ### C. Transactional / Operational Tables (7 Tabel)
+*(Visualisasi lengkap relasi ERD Batch 3 tersedia di [Database-Schema/README.md](./Database-Schema/README.md))*
+
+![ERD Batch 3](./Database-Schema/erd-batch3.jpg)
+
 15. **`counseling_cases`**: `case_number VARCHAR(50) UNIQUE(active)`, `student_id FK(students)`, `category_id FK(counseling_categories)`, `status_id FK(case_statuses)`, `priority_id FK(case_priorities)`, `referral_source_id FK(referral_sources)`, `counselor_id FK(teachers)`, `reported_by FK(users)`, `title VARCHAR(200)`, `description TEXT`, `incident_date DATE`, `reported_date DATE`, `resolution_date DATE`
-16. **`counseling_appointments`**: `student_id FK(students)`, `counselor_id FK(teachers)`, `case_id FK(counseling_cases) NULL`, `appointment_date DATE`, `start_time TIME`, `end_time TIME`, `purpose TEXT`, `status_id FK(case_statuses)`, `notes TEXT`
-17. **`counseling_sessions`**: `case_id FK(counseling_cases)`, `counselor_id FK(teachers)`, `method_id FK(counseling_methods)`, `outcome_id FK(session_outcomes)`, `session_number INTEGER`, `session_date DATE`, `start_time TIME`, `end_time TIME`, `location VARCHAR(150)`, `discussion TEXT`, `result TEXT` *(partial unique `(case_id, session_number)`)*
+16. **`counseling_appointments`**: `student_id FK(students)`, `counselor_id FK(teachers)`, `case_id FK(counseling_cases) NULL`, `appointment_date DATE`, `start_time TIME`, `end_time TIME`, `purpose TEXT`, `status_id FK(case_statuses)`, `notes TEXT` *(`CHECK (end_time > start_time)`)*
+17. **`counseling_sessions`**: `case_id FK(counseling_cases)`, `counselor_id FK(teachers)`, `method_id FK(counseling_methods)`, `outcome_id FK(session_outcomes)`, `session_number INTEGER`, `session_date DATE`, `start_time TIME`, `end_time TIME`, `location VARCHAR(150)`, `discussion TEXT`, `result TEXT` *(partial unique `(case_id, session_number)`, `CHECK (session_number > 0)`, `CHECK (start_time IS NULL OR end_time IS NULL OR end_time > start_time)`)*
 18. **`counseling_notes`**: `case_id FK(counseling_cases)`, `session_id FK(counseling_sessions) NULL`, `counselor_id FK(teachers)`, `note_title VARCHAR(200)`, `note_content TEXT`, `is_confidential BOOLEAN NOT NULL DEFAULT TRUE`
 19. **`counseling_followups`**: `case_id FK(counseling_cases)`, `session_id FK(counseling_sessions) NULL`, `counselor_id FK(teachers)`, `followup_date DATE`, `description TEXT`, `evaluation TEXT`, `next_followup_date DATE`, `is_completed BOOLEAN NOT NULL DEFAULT FALSE`
 20. **`counseling_attachments`**: `case_id FK(counseling_cases)`, `session_id FK(counseling_sessions) NULL`, `uploaded_by FK(users)`, `file_name VARCHAR(255)`, `file_path VARCHAR(500)`, `file_type VARCHAR(100)`, `file_size BIGINT CHECK (file_size >= 0)`
 21. **`notifications`**: `user_id FK(users)`, `title VARCHAR(200)`, `message TEXT`, `reference_type VARCHAR(100)`, `reference_id BIGINT`, `is_read BOOLEAN NOT NULL DEFAULT FALSE`, `read_at TIMESTAMPTZ`
 
-### Index Dasar (Sesuai MWB) & Kandidat Performance Tuning
+### Index Dasar (Sesuai MWB) & Deferred Index Optimizations (Wajib Di-revisit saat Fase 3)
 PostgreSQL **tidak otomatis** membuat index pada kolom *Foreign Key*. Skema dasar di `docs/Database-Schema/simbk_postgresql_schema.sql` mengikuti MWB (index pada setiap FK + `idx_student_class`, `idx_cases_reported_date`, `idx_appointment_date`, `idx_session_date`, `idx_followup_date`, dan `idx_notification_user (user_id, is_read)`).
-Saat query produksi mulai diuji dengan `EXPLAIN ANALYZE`, kandidat index komposit tambahan untuk migrasi optimasi berikutnya:
-- `counseling_cases (student_id, status_id, counselor_id)`
-- `counseling_appointments (counselor_id, appointment_date)` *(untuk cek jadwal bentrok cepat)*
-- `counseling_sessions (case_id, session_date)`
-- `notifications (user_id, is_read, create_at DESC)` *(untuk lonceng notifikasi yang selalu cepat)*
+
+> **Deferred Optimization Checklist (Keputusan Batch 3 — Opsi 3A):**
+> Sengaja **ditunda** hingga Fase 3 agar tiap query nyata bisa diukur *before vs after* memakai `EXPLAIN ANALYZE` di Beekeeper Studio (sesuai aturan *Inspect the SQL* di `AGENTS.md`). Wajib dievaluasi kembali dan dibuatkan migration index terpisah saat membangun slice terkait:
+> - [ ] **Slice 3 (`counseling_cases`):** `CREATE INDEX idx_cases_student_status_counselor ON counseling_cases (student_id, status_id, counselor_id) WHERE delete_at IS NULL;`
+> - [ ] **Slice 4 (`counseling_appointments` — overlap check):** `CREATE INDEX idx_appointments_counselor_date ON counseling_appointments (counselor_id, appointment_date) WHERE delete_at IS NULL;` *(plus evaluasi anti-overlap race condition via transaksi / `btree_gist` exclusion constraint)*
+> - [ ] **Slice 5 (`counseling_sessions`):** `CREATE INDEX idx_sessions_case_date ON counseling_sessions (case_id, session_date) WHERE delete_at IS NULL;`
+> - [ ] **Slice 4/6 (`notifications` — lonceng notifikasi):** `CREATE INDEX idx_notifications_user_unread_recent ON notifications (user_id, is_read, create_at DESC) WHERE delete_at IS NULL;`
 
 ---
 

@@ -4,6 +4,7 @@ Folder ini menyimpan referensi tunggal skema database SIMBK (konversi dari `docu
 - `simbk_postgresql_schema.sql` — DDL lengkap 21 tabel (9 Lookup + 5 Master + 7 Transactional).
 - `document.mwb.xml` — File sumber asli MySQL Workbench.
 - `erd-batch1-batch2.png` — Visualisasi relasi tabel Lookup (Batch 1) & Master (Batch 2).
+- `erd-batch3.jpg` — Visualisasi relasi tabel Transactional (Batch 3) terhadap Master & Lookup.
 
 ---
 
@@ -27,6 +28,8 @@ erDiagram
 ---
 
 ## 2. ERD Visual: Batch 3 (Transactional Tables & Relasi ke Master/Lookup)
+
+![ERD Batch 3](./erd-batch3.jpg)
 
 ```mermaid
 erDiagram
@@ -70,3 +73,5 @@ erDiagram
 2. **Audit & Soft Delete Wajib:** Semua 21 tabel memakai `create_at`, `update_at`, `delete_at` (`TIMESTAMPTZ`), dengan trigger `BEFORE UPDATE` `set_update_at()`.
 3. **Partial Unique Index (`WHERE delete_at IS NULL`):** Memastikan data yang sudah di-*soft-delete* tidak memblokir pendaftaran ulang data aktif baru.
 4. **Case-Insensitive Identity (`users`):** Karena PostgreSQL bersifat *case-sensitive* (berbeda dari `utf8mb4_0900_ai_ci` MySQL), index unik `uq_users_username` dan `uq_users_email` memakai `LOWER(username)` dan `LOWER(email)` disertai normalisasi `.trim().toLowerCase()` di layer aplikasi.
+5. **DB-Level Sanity `CHECK` Constraints (Batch 3):** Selain `CHECK (file_size >= 0)` pada `counseling_attachments`, PostgreSQL juga menjaga `chk_appointments_time_range (end_time > start_time)`, `chk_sessions_time_range (start_time IS NULL OR end_time IS NULL OR end_time > start_time)`, dan `chk_sessions_number_positive (session_number > 0)`.
+6. **Status Janji Temu pada `case_statuses`:** Mengikuti relasi `.mwb` (`counseling_appointments.status_id -> case_statuses.id`), seeder Batch 3 menambahkan 4 status janji temu (`SCHEDULED`, `CONFIRMED`, `CANCELLED`, `COMPLETED`) tanpa mengubah 5 status kasus Batch 1 (`OPEN`, `IN_PROGRESS`, `MONITORING`, `RESOLVED`, `CLOSED`).

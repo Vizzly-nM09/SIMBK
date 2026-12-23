@@ -5,6 +5,7 @@
 --   - No ENUM types (all options stored in 9 lookup tables)
 --   - Soft delete & audit columns preserved verbatim: create_at, update_at, delete_at
 --   - MySQL BIGINT UNSIGNED -> BIGINT (with CHECK >= 0 on file_size)
+--   - Intentional DB CHECK hardening vs MWB: end_time > start_time on counseling_appointments & counseling_sessions, session_number > 0 on counseling_sessions
 --   - MySQL TINYINT(1)      -> BOOLEAN NOT NULL DEFAULT FALSE/TRUE (intentional NOT NULL tightening vs MWB on 5 boolean cols)
 --   - MySQL TIMESTAMP       -> TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP + trigger for ON UPDATE CURRENT_TIMESTAMP (intentional NOT NULL tightening vs MWB on create_at/update_at)
 --   - MySQL utf8mb4_0900_ai_ci -> PostgreSQL default collation is case-sensitive; users(username, email) use functional LOWER(...) partial unique indexes + app-level trim/lowercase normalization
@@ -315,6 +316,7 @@ CREATE TABLE counseling_appointments (
   create_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
   update_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
   delete_at TIMESTAMPTZ,
+  CONSTRAINT chk_appointments_time_range CHECK (end_time > start_time),
   CONSTRAINT fk_appointments_cases FOREIGN KEY (case_id) REFERENCES counseling_cases (id) ON UPDATE CASCADE ON DELETE SET NULL,
   CONSTRAINT fk_appointments_counselors FOREIGN KEY (counselor_id) REFERENCES teachers (id) ON UPDATE CASCADE ON DELETE RESTRICT,
   CONSTRAINT fk_appointments_status FOREIGN KEY (status_id) REFERENCES case_statuses (id) ON UPDATE CASCADE ON DELETE RESTRICT,
@@ -345,6 +347,8 @@ CREATE TABLE counseling_sessions (
   create_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
   update_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
   delete_at TIMESTAMPTZ,
+  CONSTRAINT chk_sessions_number_positive CHECK (session_number > 0),
+  CONSTRAINT chk_sessions_time_range CHECK (start_time IS NULL OR end_time IS NULL OR end_time > start_time),
   CONSTRAINT fk_sessions_cases FOREIGN KEY (case_id) REFERENCES counseling_cases (id) ON UPDATE CASCADE ON DELETE RESTRICT,
   CONSTRAINT fk_sessions_counselors FOREIGN KEY (counselor_id) REFERENCES teachers (id) ON UPDATE CASCADE ON DELETE RESTRICT,
   CONSTRAINT fk_sessions_methods FOREIGN KEY (method_id) REFERENCES counseling_methods (id) ON UPDATE CASCADE ON DELETE RESTRICT,
