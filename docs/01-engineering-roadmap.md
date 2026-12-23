@@ -19,7 +19,7 @@ simbk/
 │   │   ├── config/           # DB config (database.ts, sequelize.cjs), env validation (env.ts)
 │   │   ├── database/
 │   │   │   ├── migrations/   # Versioned SQL/Sequelize migrations (.cjs)
-│   │   │   ├── models/       # Sequelize models + associations
+│   │   │   ├── models/       # Sequelize TS models (lookup/, master/, transactional/, associations.ts, index.ts)
 │   │   │   └── seeders/      # Data awal Lookup Tables + Admin default (.cjs)
 │   │   ├── middlewares/      # notFound, errorHandler, auth, rbac, validate, rateLimiter
 │   │   ├── modules/          # Feature-based modules (health, auth, students, cases, sessions, etc.)
