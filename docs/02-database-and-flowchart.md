@@ -90,7 +90,7 @@ erDiagram
 20. **`counseling_attachments`**: `case_id FK(counseling_cases)`, `session_id FK(counseling_sessions) NULL`, `uploaded_by FK(users)`, `file_name VARCHAR(255)`, `file_path VARCHAR(500)`, `file_type VARCHAR(100)`, `file_size BIGINT CHECK (file_size >= 0)`
 21. **`notifications`**: `user_id FK(users)`, `title VARCHAR(200)`, `message TEXT`, `reference_type VARCHAR(100)`, `reference_id BIGINT`, `is_read BOOLEAN NOT NULL DEFAULT FALSE`, `read_at TIMESTAMPTZ`
 
-### Index Dasar (Sesuai MWB) & Deferred Index Optimizations (Wajib Di-revisit saat Fase 3)
+### Index Dasar (Sesuai MWB) & Deferred Index Optimizations (Wajib direvisit saat Fase 3)
 PostgreSQL **tidak otomatis** membuat index pada kolom *Foreign Key*. Skema dasar di `docs/Database-Schema/simbk_postgresql_schema.sql` mengikuti MWB (index pada setiap FK + `idx_student_class`, `idx_cases_reported_date`, `idx_appointment_date`, `idx_session_date`, `idx_followup_date`, dan `idx_notification_user (user_id, is_read)`).
 
 > **Deferred Optimization Checklist (Keputusan Batch 3 — Opsi 3A):**

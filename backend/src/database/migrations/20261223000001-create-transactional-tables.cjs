@@ -196,10 +196,11 @@ module.exports = {
           file_name VARCHAR(255) NOT NULL,
           file_path VARCHAR(500) NOT NULL,
           file_type VARCHAR(100),
-          file_size BIGINT CHECK (file_size >= 0),
+          file_size BIGINT,
           create_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
           update_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
           delete_at TIMESTAMPTZ,
+          CONSTRAINT chk_attachments_file_size_non_negative CHECK (file_size >= 0),
           CONSTRAINT fk_attachments_cases FOREIGN KEY (case_id) REFERENCES counseling_cases (id) ON UPDATE CASCADE ON DELETE RESTRICT,
           CONSTRAINT fk_attachments_sessions FOREIGN KEY (session_id) REFERENCES counseling_sessions (id) ON UPDATE CASCADE ON DELETE SET NULL,
           CONSTRAINT fk_attachments_users FOREIGN KEY (uploaded_by) REFERENCES users (id) ON UPDATE CASCADE ON DELETE RESTRICT
