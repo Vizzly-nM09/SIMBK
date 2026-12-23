@@ -67,7 +67,8 @@ Seluruh endpoint list mendukung query parameter standar:
 | `400` | `VALIDATION_ERROR` | Payload / query / params gagal validasi Zod |
 | `400` | `INVALID_JSON` | Body JSON rusak / tidak bisa di-parse |
 | `401` | `UNAUTHORIZED` | Token tidak ada, tidak valid, atau akun non-aktif (`is_active = false`) |
-| `401` | `TOKEN_EXPIRED` | Access token kedaluwarsa (sinyal bagi frontend memanggil `/auth/refresh`) |
+| `401` | `TOKEN_EXPIRED` | **Access token** kedaluwarsa (sinyal bagi frontend memanggil `POST /api/v1/auth/refresh`) |
+| `401` | `REFRESH_TOKEN_EXPIRED` | **Refresh token** kedaluwarsa (cookie dihapus server; frontend langsung redirect ke `/login` tanpa retry refresh) |
 | `401` | `TOKEN_ROTATED` | Refresh token lama baru saja dirotasi dalam *grace window* 10 detik (retry paralel; sesi tidak dicabut) |
 | `401` | `TOKEN_REUSE_DETECTED` | Refresh token yang sudah dicabut / dirotasi di luar *grace window* dipakai ulang (seluruh family dicabut) |
 | `403` | `FORBIDDEN` | Role tidak berhak atau melanggar kepemilikan resource (anti-IDOR) |
@@ -112,23 +113,23 @@ Untuk mencegah penyalahgunaan token curian dan memastikan logout benar-benar mem
 | `create_at`, `update_at`, `delete_at` | `TIMESTAMPTZ` | Wajib mengikuti standar SIMBK + trigger `set_update_at()` |
 
 - **Index wajib:** `uq_refresh_tokens_token_hash (token_hash) WHERE delete_at IS NULL`, `idx_refresh_tokens_user_id (user_id)`, `idx_refresh_tokens_family_id (family_id)`.
-- **Aturan Rotation, Grace Window & Reuse Detection:**
-  1. Saat `POST /auth/refresh`, backend memverifikasi signature JWT cookie, menghitung SHA-256 `token_hash`, lalu di dalam 1 transaksi mengunci baris token dan memeriksa status user secara atomik:
+- **Aturan Rotation, Global Lock Ordering, Grace Window & Reuse Detection:**
+  - **Aturan Global Lock Order (Anti-Deadlock `40P01`):** Seluruh transaksi yang menyentuh `users` dan `refresh_tokens` **wajib mengunci `users` terlebih dahulu, baru `refresh_tokens`**.
+  1. Saat `POST /auth/refresh`, backend memverifikasi signature JWT cookie untuk mengekstrak `sub` (`user_id`), menghitung SHA-256 `token_hash`, lalu di dalam 1 transaksi mengunci baris secara berurutan (`users` → `refresh_tokens`):
      ```sql
-     SELECT * FROM refresh_tokens
-     WHERE token_hash = :token_hash AND delete_at IS NULL
-     FOR UPDATE;
-
      SELECT id, role_id, is_active, delete_at FROM users
-     WHERE id = :user_id
+     WHERE id = :sub
      FOR SHARE;
+
+     SELECT * FROM refresh_tokens
+     WHERE token_hash = :token_hash AND user_id = :sub AND delete_at IS NULL
+     FOR UPDATE;
      ```
-     *(Mengunci baris `users` dengan `FOR SHARE` mencegah race condition bila `ADMIN` menonaktifkan akun secara paralel dengan `SELECT ... FOR UPDATE` pada `users` + bulk revoke `refresh_tokens`.)*
   2. **Cabang A — Token Aktif & User Valid (`revoked_at IS NULL` & `expires_at > NOW()` & `users.is_active = true` & `users.delete_at IS NULL`):** Tandai token lama `revoked_at = NOW()` + `replaced_by_token_hash = :new_hash`, simpan baris token baru pada `family_id` yang sama, lalu set cookie baru dan kembalikan `access_token` baru.
   3. **Cabang B — Rotasi Paralel dalam Grace Window (`revoked_at IS NOT NULL` AND `replaced_by_token_hash IS NOT NULL` AND `NOW() - revoked_at <= INTERVAL '10 seconds'`):** Diperlakukan sebagai request paralel yang sah (multi-tab / retry jaringan). **Jangan** cabut `family_id` dan **jangan** hapus cookie browser; kembalikan `401 TOKEN_ROTATED` agar tab/request kedua (dikombinasikan dengan *single-flight refresh lock* di Frontend `src/lib/`) cukup mengulang request dengan cookie hasil rotasi terbaru.
   4. **Cabang C — Reuse / Pencurian Sejati (`revoked_at IS NOT NULL` AND (`replaced_by_token_hash IS NULL` OR `NOW() - revoked_at > INTERVAL '10 seconds'`)):** Cabut seluruh sesi pada family tersebut (`UPDATE refresh_tokens SET revoked_at = NOW() WHERE family_id = :family_id AND revoked_at IS NULL`), hapus cookie, dan kembalikan `401 TOKEN_REUSE_DETECTED`.
-  5. **Cabang D — Token Tidak Ditemukan, Kedaluwarsa, atau User Non-Aktif (`row` tidak ada, atau `revoked_at IS NULL` dengan `expires_at <= NOW()` / `users.is_active = false` / `users.delete_at IS NOT NULL`):** Bila baris aktif masih ada, tandai `revoked_at = NOW()` & `replaced_by_token_hash = NULL`, hapus cookie browser, dan kembalikan `401 TOKEN_EXPIRED` (jika kedaluwarsa) atau `401 UNAUTHORIZED` (jika token tidak dikenal atau user non-aktif/diarsipkan).
-  6. Saat `POST /auth/logout` atau saat admin menonaktifkan user (`is_active = false`, dengan `SELECT ... FOR UPDATE` pada baris `users`), semua token aktif terkait langsung di-revoke dengan `revoked_at = NOW()` dan `replaced_by_token_hash = NULL`.
+  5. **Cabang D — Token Tidak Ditemukan, Kedaluwarsa, atau User Non-Aktif (`row` tidak ada, atau `revoked_at IS NULL` dengan `expires_at <= NOW()` / `users.is_active = false` / `users.delete_at IS NOT NULL`):** Bila baris aktif masih ada, tandai `revoked_at = NOW()` & `replaced_by_token_hash = NULL`, hapus cookie browser, dan kembalikan `401 REFRESH_TOKEN_EXPIRED` (jika kedaluwarsa — frontend langsung redirect ke `/login`) atau `401 UNAUTHORIZED` (jika token tidak dikenal atau user non-aktif/diarsipkan).
+  6. Saat `POST /auth/logout`, tandai token aktif `revoked_at = NOW()`, `replaced_by_token_hash = NULL`. Saat `ADMIN` menonaktifkan user (`PATCH /users/:id` `is_active = false`), jalankan **dalam 1 transaksi** mengikuti lock order global: `SELECT id FROM users WHERE id = :id AND delete_at IS NULL FOR UPDATE` → `UPDATE users SET is_active = false` → `UPDATE refresh_tokens SET revoked_at = NOW(), replaced_by_token_hash = NULL WHERE user_id = :id AND revoked_at IS NULL`.
 
 ### 2.3 Environment Variables Tambahan di Slice 1
 - `JWT_ACCESS_SECRET` (minimal **32-byte random hex / 64 karakter hex**, selaras dengan [04-production-readiness.md](./04-production-readiness.md))
@@ -175,8 +176,8 @@ Untuk mencegah penyalahgunaan token curian dan memastikan logout benar-benar mem
   - Akses lintas konselor (termasuk *reassignment* `counselor_id`) hanya dimiliki `ADMIN`.
 - **Server-Owned Fields (wajib diambil dari `req.user` / konteks autentikasi, bukan dipercaya dari request body):**
   - `counseling_cases.reported_by` = `req.user.id`.
-  - `counseling_cases.counselor_id` = saat dibuat oleh `COUNSELOR`, wajib di-set ke `actorTeacherId` (hanya `ADMIN` & `HOMEROOM_TEACHER` yang memilih `counselor_id` konselor tujuan). Pada `PATCH /cases/:id`, `counselor_id` **tidak boleh diubah** oleh `COUNSELOR` (hanya `ADMIN` yang boleh melakukan *reassignment*).
-  - `counseling_appointments.counselor_id` = saat dibuat oleh `COUNSELOR`, wajib di-set ke `actorTeacherId` (`ADMIN` & `STUDENT` memilih konselor target yang valid/aktif). Pada `PATCH /appointments/:id`, `counselor_id` **tidak boleh diubah** oleh `COUNSELOR` (hanya `ADMIN` yang boleh melakukan *reassignment*).
+  - `counseling_cases.counselor_id` = saat dibuat oleh `COUNSELOR`, wajib di-set ke `actorTeacherId` (hanya `ADMIN` & `HOMEROOM_TEACHER` yang memilih `counselor_id` konselor tujuan). Pada `PATCH /cases/:id`, `counselor_id` **tidak boleh diubah** oleh `COUNSELOR` (hanya `ADMIN` yang boleh melakukan *reassignment*). Setiap `counselor_id` target yang dipilih wajib divalidasi sebagai `teachers` aktif (`delete_at IS NULL`) yang terhubung ke `users` aktif (`is_active = true`, `delete_at IS NULL`) dengan role **`COUNSELOR`** (bukan wali kelas/guru non-BK).
+  - `counseling_appointments.counselor_id` = saat dibuat oleh `COUNSELOR`, wajib di-set ke `actorTeacherId` (`ADMIN` & `STUDENT` memilih konselor target yang valid sebagai `teachers` aktif ber-role **`COUNSELOR`** dengan `users.is_active = true`). Pada `PATCH /appointments/:id`, `counselor_id` **tidak boleh diubah** oleh `COUNSELOR` (hanya `ADMIN` yang boleh melakukan *reassignment*).
   - `counseling_sessions.counselor_id`, `counseling_notes.counselor_id`, `counseling_followups.counselor_id` = wajib `actorTeacherId` bila aktor adalah `COUNSELOR` (hanya `ADMIN` yang boleh menentukan `counselor_id` eksplisit).
   - `counseling_attachments.uploaded_by` = `req.user.id`.
   - `counseling_appointments.student_id` = `actorStudentId` bila aktor adalah `STUDENT`.
@@ -230,7 +231,7 @@ Untuk mencegah wali kelas (atau pengguna lain) secara tidak sengaja maupun senga
 
 ### 4.1 Kontrol Konkurensi & Anti-Race-Condition (6 Titik Kritis)
 Untuk mencegah *race condition* pada request paralel di PostgreSQL, Service layer wajib menerapkan mekanisme berikut dalam transaksi:
-1. **Refresh Token Rotation (`/auth/refresh`):** `SELECT ... FOR UPDATE` pada baris `refresh_tokens` dikombinasikan dengan **grace window 10 detik** untuk token yang sudah dirotasi (`replaced_by_token_hash IS NOT NULL`) sesuai Bagian 2.2, sehingga request paralel multi-tab tidak memicu *false-positive reuse* sementara pencurian token sejati tetap langsung mencabut seluruh `family_id`.
+1. **Refresh Token Rotation (`/auth/refresh`) vs Admin Deactivation:** Gunakan **urutan lock global `users` dulu baru `refresh_tokens`** (`users FOR SHARE` → `refresh_tokens FOR UPDATE` di `/auth/refresh`; `users FOR UPDATE` → update `users` → bulk revoke `refresh_tokens` dalam 1 transaksi saat deaktivasi) untuk mencegah deadlock `40P01`, dikombinasikan dengan **grace window 10 detik** untuk rotasi paralel (`401 TOKEN_ROTATED`) sesuai Bagian 2.2.
 2. **Appointment Overlap Check (`POST`/`PATCH /appointments`):** Gunakan `SELECT pg_advisory_xact_lock(hashtext('appt:' || counselor_id || ':' || appointment_date))` dalam transaksi sebelum cek overlap & insert (dan evaluasi `btree_gist` exclusion constraint di Slice 4).
 3. **Case Deduplication & `case_number` (`POST /cases`):** Gunakan `pg_advisory_xact_lock` berbasis `(student_id, category_id)` saat dedupe check, serta generator `case_number` `BK-YYYY-XXXX` dengan retry terbatas pada `23505 unique_violation`.
 4. **Auto-Increment `session_number` (`POST /cases/:caseId/sessions`):** Kunci baris induk `SELECT id FROM counseling_cases WHERE id = :caseId FOR UPDATE` sebelum menghitung `MAX(session_number) + 1` (plus retry pada `23505`).
@@ -292,7 +293,7 @@ stateDiagram-v2
 | :---: | :--- | :--- | :--- |
 | `GET` | `/api/v1/lookups/:type` | Authenticated | `:type` whitelist: `roles`, `genders`, `academic-years`, `counseling-categories`, `case-statuses`, `case-priorities`, `referral-sources`, `counseling-methods`, `session-outcomes`. Untuk `STUDENT`, dibatasi ke whitelist publik (`genders`, `academic-years`, `case-statuses?scope=appointment`, `counseling-methods`). |
 | `POST` / `PATCH` / `DELETE` | `/api/v1/lookups/:type` & `/:id` | `ADMIN` | CRUD + soft delete (cek relasi aktif → `409 RESOURCE_IN_USE`). Khusus `academic-years`, saat set `is_active = true`, nonaktifkan tahun ajaran aktif sebelumnya dalam 1 transaksi. |
-| `GET` / `POST` / `PATCH` / `DELETE` | `/api/v1/users` & `/:id` | `ADMIN` | Manajemen akun, reset password, toggle `is_active` (jika diubah ke `false`, langsung revoke seluruh `refresh_tokens` user tersebut). Normalisasi `.trim().toLowerCase()` pada `username` & `email`, konversi `'' -> null` pada field opsional. |
+| `GET` / `POST` / `PATCH` / `DELETE` | `/api/v1/users` & `/:id` | `ADMIN` | Manajemen akun, reset password, toggle `is_active` (jika diubah ke `false`, jalankan dalam 1 transaksi dengan urutan lock `users FOR UPDATE` → update `is_active` → bulk revoke `refresh_tokens`). Normalisasi `.trim().toLowerCase()` pada `username` & `email`, konversi `'' -> null` pada field opsional. |
 | `GET` / `POST` / `PATCH` / `DELETE` | `/api/v1/teachers` & `/:id` | Read: Auth; Write: `ADMIN` | CRUD Guru / Konselor (`nip` optional `'' -> null`). |
 | `GET` / `POST` / `PATCH` / `DELETE` | `/api/v1/students` & `/:id` | Read: `ADMIN`, `COUNSELOR`, `HOMEROOM_TEACHER` (scoped); Write: `ADMIN` | CRUD Siswa (`nis` wajib unik, `nisn` optional `'' -> null`). Profil & kelas aktif `STUDENT` dibaca lewat `GET /api/v1/auth/me`. |
 | `GET` / `POST` / `PATCH` / `DELETE` | `/api/v1/classrooms` & `/:id` | Read: `ADMIN`, `COUNSELOR`, `HOMEROOM_TEACHER` (scoped); Write: `ADMIN` | CRUD Kelas per `academic_year_id`. |
@@ -314,8 +315,8 @@ stateDiagram-v2
 | :---: | :--- | :--- | :--- |
 | `GET` | `/api/v1/appointments` | All Auth (scoped per role) | Filter `date_from`, `date_to`, `counselor_id`, `student_id`, `status_id`. `STUDENT` hanya melihat miliknya sendiri. |
 | `GET` | `/api/v1/appointments/:id` | All Auth (anti-IDOR) | Detail janji temu; tolak `403` jika bukan pemilik/berwenang. |
-| `POST` | `/api/v1/appointments` | `ADMIN`, `COUNSELOR` (own), `STUDENT` (own) | **Dilindungi 3 lapis anti-spam**. **Anti-IDOR:** jika pembuat `STUDENT`, `student_id` diambil dari `req.user` (`actorStudentId`, bukan body); jika pembuat `COUNSELOR`, `counselor_id` di-set ke `actorTeacherId` (bukan body). Validasi `end_time > start_time` & **overlap check** dengan advisory lock pada `(counselor_id, appointment_date)` untuk status aktif (`SCHEDULED`, `CONFIRMED`): kondisi bentrok `existing.start_time < new.end_time AND existing.end_time > new.start_time` → `409 SCHEDULE_CONFLICT`. Trigger notifikasi (`reference_type: 'COUNSELING_APPOINTMENT'`, `reference_id: appointment.id`) ke `teachers.user_id` (bila dibuat `STUDENT`) atau `students.user_id` (bila dibuat `COUNSELOR`/`ADMIN`); skip aman jika target `user_id IS NULL`. |
-| `PATCH` | `/api/v1/appointments/:id` | `ADMIN`, `COUNSELOR` (own) | Reschedule tanggal/jam (wajib ulangi overlap check; `counselor_id` hanya boleh diubah oleh `ADMIN`) + trigger notifikasi (`reference_type: 'COUNSELING_APPOINTMENT'`, `reference_id: appointment.id`, skip aman jika target `user_id IS NULL`). |
+| `POST` | `/api/v1/appointments` | `ADMIN`, `COUNSELOR` (own), `STUDENT` (own) | **Dilindungi 3 lapis anti-spam**. **Anti-IDOR & Validasi Relasi:** jika pembuat `STUDENT`, `student_id` diambil dari `req.user` (`actorStudentId`, bukan body); jika pembuat `COUNSELOR`, `counselor_id` di-set ke `actorTeacherId`; target `counselor_id` wajib merupakan guru aktif ber-role `COUNSELOR` dengan user aktif. Jika `case_id` diisi, wajib merujuk `counseling_cases` aktif (`delete_at IS NULL`) dengan `student_id` & `counselor_id` yang cocok (`422` jika tidak cocok). Validasi `end_time > start_time` & **overlap check** dengan advisory lock pada `(counselor_id, appointment_date)` untuk status aktif (`SCHEDULED`, `CONFIRMED`): `existing.start_time < new.end_time AND existing.end_time > new.start_time` → `409 SCHEDULE_CONFLICT`. Trigger notifikasi (`reference_type: 'COUNSELING_APPOINTMENT'`, `reference_id: appointment.id`) ke `teachers.user_id` (bila dibuat `STUDENT`) atau `students.user_id` (bila dibuat `COUNSELOR`/`ADMIN`); skip aman jika target `user_id IS NULL`. |
+| `PATCH` | `/api/v1/appointments/:id` | `ADMIN`, `COUNSELOR` (own) | Reschedule tanggal/jam atau *reassignment* `counselor_id` (hanya `ADMIN`, target wajib role `COUNSELOR` aktif). Setiap perubahan jadwal **atau** `counselor_id` wajib menjalankan ulang **overlap check** dengan advisory lock pada `(target_counselor_id, target_appointment_date)`. Jika `case_id` diubah (non-null), wajib aktif dan cocok dengan `student_id` & `counselor_id` efektif. Trigger notifikasi (`reference_type: 'COUNSELING_APPOINTMENT'`, `reference_id: appointment.id`, skip aman jika target `user_id IS NULL`). |
 | `PATCH` | `/api/v1/appointments/:id/status` | `ADMIN`, `COUNSELOR` (own), `STUDENT` (own, cancel only) | Validasi state machine janji temu (Bagian 5.2) dengan row lock `FOR UPDATE` + trigger notifikasi (`reference_type: 'COUNSELING_APPOINTMENT'`, `reference_id: appointment.id`, skip aman jika target `user_id IS NULL`). |
 | `GET` | `/api/v1/notifications` | All Auth (own only) | Paginated (`page`, `limit`), filter `?is_read=false`, urut `create_at DESC`; bentuk `meta`: `{ page, limit, total, totalPages, unreadCount }`. Nilai baku `reference_type`: `'COUNSELING_CASE' \| 'COUNSELING_APPOINTMENT' \| 'COUNSELING_FOLLOWUP'`, `reference_id`: ID `string` terkait, `title` ringkas (maks 200 char, misal `"Kasus Baru Ditugaskan"` / `"Janji Temu Dikonfirmasi"`), `message` deskriptif tanpa konten rahasia. |
 | `PATCH` | `/api/v1/notifications/:id/read` | All Auth (own only) | Set `is_read = true`, `read_at = NOW()`. |
