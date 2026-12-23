@@ -133,6 +133,7 @@ flowchart TD
 ```
 
 ### Flowchart 2: Siklus Hidup Kasus Konseling (End-to-End BK Workflow + Anti-Spam)
+*(Catatan: diagram berikut menggambarkan alur bisnis / user journey operasional BK; pada level API, pembuatan kasus `POST /cases` dan pembuatan janji temu `POST /appointments` adalah dua transaksi terpisah yang masing-masing dilindungi anti-spam & validasi sendiri.)*
 ```mermaid
 flowchart TD
     Start(["Laporan Masuk: Wali Kelas / Guru BK / Admin"]) --> AntiSpam{"Lapis Anti-Spam: Rate Limit, Idempotency-Key & Deduplication"}
