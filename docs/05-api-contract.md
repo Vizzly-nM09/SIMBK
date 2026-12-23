@@ -113,16 +113,22 @@ Untuk mencegah penyalahgunaan token curian dan memastikan logout benar-benar mem
 
 - **Index wajib:** `uq_refresh_tokens_token_hash (token_hash) WHERE delete_at IS NULL`, `idx_refresh_tokens_user_id (user_id)`, `idx_refresh_tokens_family_id (family_id)`.
 - **Aturan Rotation, Grace Window & Reuse Detection:**
-  1. Saat `POST /auth/refresh`, backend memverifikasi signature JWT cookie, menghitung SHA-256 `token_hash`, lalu mengunci baris di dalam transaksi:
+  1. Saat `POST /auth/refresh`, backend memverifikasi signature JWT cookie, menghitung SHA-256 `token_hash`, lalu di dalam 1 transaksi mengunci baris token dan memeriksa status user secara atomik:
      ```sql
      SELECT * FROM refresh_tokens
      WHERE token_hash = :token_hash AND delete_at IS NULL
      FOR UPDATE;
+
+     SELECT id, role_id, is_active, delete_at FROM users
+     WHERE id = :user_id
+     FOR SHARE;
      ```
-  2. **Cabang A — Token Aktif (`revoked_at IS NULL` & `expires_at > NOW()` & `users.is_active = true` & `users.delete_at IS NULL`):** Dalam transaksi yang sama, tandai token lama `revoked_at = NOW()` + `replaced_by_token_hash = :new_hash`, simpan baris token baru pada `family_id` yang sama, lalu set cookie baru dan kembalikan `access_token` baru.
+     *(Mengunci baris `users` dengan `FOR SHARE` mencegah race condition bila `ADMIN` menonaktifkan akun secara paralel dengan `SELECT ... FOR UPDATE` pada `users` + bulk revoke `refresh_tokens`.)*
+  2. **Cabang A — Token Aktif & User Valid (`revoked_at IS NULL` & `expires_at > NOW()` & `users.is_active = true` & `users.delete_at IS NULL`):** Tandai token lama `revoked_at = NOW()` + `replaced_by_token_hash = :new_hash`, simpan baris token baru pada `family_id` yang sama, lalu set cookie baru dan kembalikan `access_token` baru.
   3. **Cabang B — Rotasi Paralel dalam Grace Window (`revoked_at IS NOT NULL` AND `replaced_by_token_hash IS NOT NULL` AND `NOW() - revoked_at <= INTERVAL '10 seconds'`):** Diperlakukan sebagai request paralel yang sah (multi-tab / retry jaringan). **Jangan** cabut `family_id` dan **jangan** hapus cookie browser; kembalikan `401 TOKEN_ROTATED` agar tab/request kedua (dikombinasikan dengan *single-flight refresh lock* di Frontend `src/lib/`) cukup mengulang request dengan cookie hasil rotasi terbaru.
   4. **Cabang C — Reuse / Pencurian Sejati (`revoked_at IS NOT NULL` AND (`replaced_by_token_hash IS NULL` OR `NOW() - revoked_at > INTERVAL '10 seconds'`)):** Cabut seluruh sesi pada family tersebut (`UPDATE refresh_tokens SET revoked_at = NOW() WHERE family_id = :family_id AND revoked_at IS NULL`), hapus cookie, dan kembalikan `401 TOKEN_REUSE_DETECTED`.
-  5. Saat `POST /auth/logout` atau saat admin menonaktifkan user (`is_active = false`), semua token aktif terkait langsung di-revoke dengan `revoked_at = NOW()` dan `replaced_by_token_hash = NULL`.
+  5. **Cabang D — Token Tidak Ditemukan, Kedaluwarsa, atau User Non-Aktif (`row` tidak ada, atau `revoked_at IS NULL` dengan `expires_at <= NOW()` / `users.is_active = false` / `users.delete_at IS NOT NULL`):** Bila baris aktif masih ada, tandai `revoked_at = NOW()` & `replaced_by_token_hash = NULL`, hapus cookie browser, dan kembalikan `401 TOKEN_EXPIRED` (jika kedaluwarsa) atau `401 UNAUTHORIZED` (jika token tidak dikenal atau user non-aktif/diarsipkan).
+  6. Saat `POST /auth/logout` atau saat admin menonaktifkan user (`is_active = false`, dengan `SELECT ... FOR UPDATE` pada baris `users`), semua token aktif terkait langsung di-revoke dengan `revoked_at = NOW()` dan `replaced_by_token_hash = NULL`.
 
 ### 2.3 Environment Variables Tambahan di Slice 1
 - `JWT_ACCESS_SECRET` (minimal **32-byte random hex / 64 karakter hex**, selaras dengan [04-production-readiness.md](./04-production-readiness.md))
@@ -155,17 +161,22 @@ Untuk mencegah penyalahgunaan token curian dan memastikan logout benar-benar mem
 | **Counseling Appointments** | Create + Read + Update + Cancel *(tanpa Archive)* | Create + Read + Update + Cancel *(eksklusif `counselor_id === actorTeacherId`)* | Read *(jadwal siswa di kelas ampuannya)* | **Create** *(`student_id` dari sesi, bukan body)* + **Read/Cancel** *(milik sendiri)* |
 | **Counseling Sessions** | Full CRUD + Archive | CRUD *(eksklusif pada kasus `counselor_id === actorTeacherId`)* | Read **DTO metadata ringkas saja** *(tanpa `discussion` & `result`, lihat 3.4)* | **Ditolak (`403`)** |
 | **Counseling Notes (`is_confidential = false`)** | Full CRUD + Archive | CRUD *(eksklusif pada kasus `counselor_id === actorTeacherId`)* | Read *(kasus di kelas ampuannya)* | **Ditolak (`403`)** |
-| **Counseling Notes (`is_confidential = true`)** | **Policy-Controlled Super-Access** *(lihat 3.3)* | CRUD *(eksklusif `counselor_id === actorTeacherId`)* | **Ditolak Mutlak (`403` / difilter di SQL)** | **Ditolak Mutlak (`403`)** |
-| **Counseling Followups** | Full CRUD + Archive | CRUD *(eksklusif pada kasus `counselor_id === actorTeacherId`)* | Read *(kasus di kelas ampuannya)* | **Ditolak (`403`)** |
-| **Counseling Attachments** | Full CRUD + Download | CRUD + Download *(eksklusif pada kasus `counselor_id === actorTeacherId`)* | **Ditolak Mutlak (`403`)** *(lihat 3.4)* | **Ditolak (`403`)** |
+| **Counseling Notes (`is_confidential = true`)** | **Policy-Controlled Super-Access** *(lihat 3.3)* | CRUD *(eksklusif pada kasus `counseling_cases.counselor_id === actorTeacherId`)* | **Ditolak Mutlak (`403` / difilter di SQL)** | **Ditolak Mutlak (`403`)** |
+| **Counseling Followups** | Full CRUD + Archive | CRUD *(eksklusif pada kasus `counseling_cases.counselor_id === actorTeacherId`)* | Read *(kasus di kelas ampuannya)* | **Ditolak (`403`)** |
+| **Counseling Attachments** | Full CRUD + Download | CRUD + Download *(eksklusif pada kasus `counseling_cases.counselor_id === actorTeacherId` via join `case_id`)* | **Ditolak Mutlak (`403`)** *(lihat 3.4)* | **Ditolak (`403`)** |
 | **Notifications** | Read/Update *(milik sendiri)* | Read/Update *(milik sendiri)* | Read/Update *(milik sendiri)* | Read/Update *(milik sendiri)* |
 | **Dashboard & Reports** | Full school-wide (`/dashboard/summary`, `/reports/cases`) | Scope `counselor_id === actorTeacherId` (`/dashboard/summary`, `/reports/cases`) | Ringkasan kelas ampuannya (`/dashboard/summary`) | Ringkasan jadwal sendiri (`/dashboard/student`) |
 
 ### 3.2.1 Aturan Ownership `COUNSELOR` & Server-Owned Fields (Anti-IDOR)
-- **Strict Counselor Ownership:** `COUNSELOR` hanya dapat membaca, mengubah, dan mengarsipkan kasus, janji temu, sesi, catatan, tindak lanjut, serta lampiran yang ditugaskan kepadanya (`counselor_id === actorTeacherId`). Akses lintas konselor hanya dimiliki `ADMIN`.
-- **Server-Owned Fields (wajib diambil dari sesi `req.user`, bukan dipercaya dari request body):**
+- **Aturan Kanonik Kepemilikan `COUNSELOR`:**
+  - **Kasus (`counseling_cases`):** `COUNSELOR` hanya dapat membaca, mengubah, dan mengarsipkan kasus dengan `counseling_cases.counselor_id === actorTeacherId`.
+  - **Janji Temu (`counseling_appointments`):** `COUNSELOR` hanya dapat membaca, membuat, menjadwal ulang (*reschedule*), dan membatalkan/menyelesaikan janji temu dengan `counseling_appointments.counselor_id === actorTeacherId` *(tanpa endpoint arsip/`DELETE`)*.
+  - **Seluruh Resource Anak Kasus (`counseling_sessions`, `counseling_notes` termasuk `is_confidential = true`, `counseling_followups`, `counseling_attachments`):** Kepemilikan `COUNSELOR` ditentukan secara tunggal melalui kasus induknya: **`counseling_cases.counselor_id === actorTeacherId`** (via `case_id`; `counseling_attachments` tidak memiliki kolom `counselor_id`). Kolom `counselor_id` pada baris `sessions`/`notes`/`followups` murni berfungsi sebagai **audit penulis** (*server-owned*), bukan celah akses lintas konselor setelah kasus dialihkan.
+  - Akses lintas konselor (termasuk *reassignment* `counselor_id`) hanya dimiliki `ADMIN`.
+- **Server-Owned Fields (wajib diambil dari `req.user` / konteks autentikasi, bukan dipercaya dari request body):**
   - `counseling_cases.reported_by` = `req.user.id`.
-  - `counseling_cases.counselor_id` = saat dibuat oleh `COUNSELOR`, wajib di-set ke `actorTeacherId` (hanya `ADMIN` & `HOMEROOM_TEACHER` yang memilih `counselor_id` konselor tujuan).
+  - `counseling_cases.counselor_id` = saat dibuat oleh `COUNSELOR`, wajib di-set ke `actorTeacherId` (hanya `ADMIN` & `HOMEROOM_TEACHER` yang memilih `counselor_id` konselor tujuan). Pada `PATCH /cases/:id`, `counselor_id` **tidak boleh diubah** oleh `COUNSELOR` (hanya `ADMIN` yang boleh melakukan *reassignment*).
+  - `counseling_appointments.counselor_id` = saat dibuat oleh `COUNSELOR`, wajib di-set ke `actorTeacherId` (`ADMIN` & `STUDENT` memilih konselor target yang valid/aktif). Pada `PATCH /appointments/:id`, `counselor_id` **tidak boleh diubah** oleh `COUNSELOR` (hanya `ADMIN` yang boleh melakukan *reassignment*).
   - `counseling_sessions.counselor_id`, `counseling_notes.counselor_id`, `counseling_followups.counselor_id` = wajib `actorTeacherId` bila aktor adalah `COUNSELOR` (hanya `ADMIN` yang boleh menentukan `counselor_id` eksplisit).
   - `counseling_attachments.uploaded_by` = `req.user.id`.
   - `counseling_appointments.student_id` = `actorStudentId` bila aktor adalah `STUDENT`.
@@ -181,7 +192,7 @@ Untuk mencegah penyalahgunaan token curian dan memastikan logout benar-benar mem
    - Di UI Frontend ([03-design-system-and-mockup.md](./03-design-system-and-mockup.md)), konten catatan dengan `is_confidential = true` wajib tampil **masked/blur secara default** dengan tombol eksplisit **"Tampilkan Isi Catatan"**.
 2. **Proteksi Level Query (Anti-IDOR):**
    - Untuk `HOMEROOM_TEACHER`, query `counseling_notes` wajib menggunakan `CounselingNote.scope('publicOnly')` (`WHERE is_confidential = false`).
-   - Untuk `COUNSELOR`, akses ke catatan rahasia hanya diizinkan jika `note.counselor_id === actorTeacherId` atau `case.counselor_id === actorTeacherId`.
+   - Untuk `COUNSELOR`, akses ke catatan rahasia mengikuti aturan kanonik Bagian 3.2.1: hanya diizinkan jika **`counseling_cases.counselor_id === actorTeacherId`** (via `case_id`).
    - Isi `note_content` wajib di-redact dari seluruh log aplikasi (`pino` redact paths).
 
 ### 3.4 Batas Akses `HOMEROOM_TEACHER` pada `counseling_sessions` & `counseling_attachments`
@@ -274,7 +285,7 @@ stateDiagram-v2
 | `POST` | `/api/v1/auth/login` | Public | Input `{ identifier, password }` (`identifier` = username/email di-trim & lowercase). Verify bcryptjs, terbitkan Access Token (15m) + Refresh Cookie (7d) + simpan hash di `refresh_tokens`. |
 | `POST` | `/api/v1/auth/refresh` | Cookie | Baca `simbk_refresh_token`, jalankan rotation + reuse detection, terbitkan Access Token & Refresh Cookie baru. |
 | `POST` | `/api/v1/auth/logout` | Auth / Cookie | Revoke refresh token aktif (`revoked_at = NOW()`), hapus cookie, kembalikan `200 OK`. |
-| `GET` | `/api/v1/auth/me` | Authenticated | Kembalikan profil user aktif (tanpa `password`), `role`, `teacher_profile` (untuk Guru/Konselor), atau `student_profile` beserta **`active_classroom`** (`id`, `name`, `grade_level`, `academic_year` dari `student_class_histories` dengan `end_date IS NULL`) untuk `STUDENT`, plus policy flags (`can_read_confidential_notes`). |
+| `GET` | `/api/v1/auth/me` | Authenticated | Kembalikan profil user aktif (tanpa `password`), `role`, `teacher_profile` (untuk Guru/Konselor), atau `student_profile` beserta **`active_classroom`** (`id`, `name`, `grade_level`, `academic_year` dari `student_class_histories` dengan `WHERE end_date IS NULL AND delete_at IS NULL ORDER BY start_date DESC, id DESC LIMIT 1`) untuk `STUDENT`, plus policy flags (`can_read_confidential_notes`). |
 
 ### Slice 2 — Master Data & Reference Management (`src/modules/lookups/`, `users/`, `teachers/`, `students/`, `classrooms/`)
 | Method | Endpoint | Role | Deskripsi & Catatan Penting |
@@ -293,8 +304,8 @@ stateDiagram-v2
 | :---: | :--- | :--- | :--- |
 | `GET` | `/api/v1/cases` | `ADMIN`, `COUNSELOR` (own), `HOMEROOM_TEACHER` (scoped) | Pagination + filter `status_id`, `priority_id`, `category_id`, `counselor_id`, `student_id`, `date_from`, `date_to`, `search` (`case_number`, `title`, nama siswa). `COUNSELOR` otomatis terfilter `counselor_id === actorTeacherId`. |
 | `GET` | `/api/v1/cases/:id` | `ADMIN`, `COUNSELOR` (own), `HOMEROOM_TEACHER` (scoped) | Detail kasus + ringkasan siswa, konselor, kategori, prioritas, status, dan ringkasan count **sesuai scope akses** (anti metadata-leak): `sessions_count`, `followups_count`, `notes_count` (dihitung dengan `publicOnly` untuk `HOMEROOM_TEACHER` & `ADMIN` saat policy `false`), serta `attachments_count` (**dihilangkan** dari respons untuk `HOMEROOM_TEACHER`). |
-| `POST` | `/api/v1/cases` | `ADMIN`, `COUNSELOR` (own), `HOMEROOM_TEACHER` (scoped) | **Dilindungi 3 lapis anti-spam**. **Anti-IDOR:** jika pelapor `HOMEROOM_TEACHER`, backend wajib memverifikasi `student_id` aktif di kelas ampuannya (`403` jika bukan); jika `COUNSELOR`, `counselor_id` di-set ke `actorTeacherId`; `reported_by` selalu `req.user.id`. Auto-generate `case_number` `BK-YYYY-XXXX`, status awal `OPEN`, trigger notifikasi (`reference_type: 'COUNSELING_CASE'`, `reference_id: case.id`) ke `teachers.user_id` milik `counselor_id` (skip aman jika `NULL`). |
-| `PATCH` | `/api/v1/cases/:id` | `ADMIN`, `COUNSELOR` (own) | Update metadata kasus (tidak mengganti status — perubahan status lewat endpoint khusus). |
+| `POST` | `/api/v1/cases` | `ADMIN`, `COUNSELOR` (own), `HOMEROOM_TEACHER` (scoped) | **Dilindungi 3 lapis anti-spam**. **Anti-IDOR:** jika pelapor `HOMEROOM_TEACHER`, backend wajib memverifikasi `student_id` aktif di kelas ampuannya (`403` jika bukan); jika `COUNSELOR`, `counselor_id` di-set ke `actorTeacherId`; `reported_by` selalu `req.user.id`. Auto-generate `case_number` `BK-YYYY-XXXX`, status awal `OPEN`, trigger notifikasi (`reference_type: 'COUNSELING_CASE'`, `reference_id: case.id`) ke `teachers.user_id` milik `counselor_id` (skip aman jika `teachers.user_id IS NULL`). |
+| `PATCH` | `/api/v1/cases/:id` | `ADMIN`, `COUNSELOR` (own) | Update metadata kasus (tidak mengganti status — perubahan status lewat endpoint khusus; `counselor_id` hanya boleh diubah oleh `ADMIN`). |
 | `PATCH` | `/api/v1/cases/:id/status` | `ADMIN`, `COUNSELOR` (own) | Validasi state machine kasus (Bagian 5.1) dengan row lock `FOR UPDATE`; isi `resolution_date` otomatis saat `RESOLVED` & kosongkan (`NULL`) saat kembali ke `MONITORING`. |
 | `DELETE` | `/api/v1/cases/:id` | `ADMIN`, `COUNSELOR` (own) | Soft delete kasus (cek relasi aktif sesuai Bagian 7). |
 
@@ -303,9 +314,9 @@ stateDiagram-v2
 | :---: | :--- | :--- | :--- |
 | `GET` | `/api/v1/appointments` | All Auth (scoped per role) | Filter `date_from`, `date_to`, `counselor_id`, `student_id`, `status_id`. `STUDENT` hanya melihat miliknya sendiri. |
 | `GET` | `/api/v1/appointments/:id` | All Auth (anti-IDOR) | Detail janji temu; tolak `403` jika bukan pemilik/berwenang. |
-| `POST` | `/api/v1/appointments` | `ADMIN`, `COUNSELOR`, `STUDENT` | **Dilindungi 3 lapis anti-spam**. **Anti-IDOR:** jika pembuat adalah `STUDENT`, `student_id` diambil otomatis dari `student_profile` milik `req.user.id` (bukan dari body). Validasi `end_time > start_time` & **overlap check** dengan advisory lock pada `(counselor_id, appointment_date)` untuk status aktif (`SCHEDULED`, `CONFIRMED`): kondisi bentrok `existing.start_time < new.end_time AND existing.end_time > new.start_time` → `409 SCHEDULE_CONFLICT`. Trigger notifikasi ke `user_id` terkait (skip aman jika `teachers.user_id` atau `students.user_id` bernilai `NULL`). |
-| `PATCH` | `/api/v1/appointments/:id` | `ADMIN`, `COUNSELOR` (own) | Reschedule tanggal/jam (wajib ulangi overlap check) + trigger notifikasi (`reference_type: 'COUNSELING_APPOINTMENT'`, skip aman jika `user_id IS NULL`). |
-| `PATCH` | `/api/v1/appointments/:id/status` | `ADMIN`, `COUNSELOR` (own), `STUDENT` (own, cancel only) | Validasi state machine janji temu (Bagian 5.2) dengan row lock `FOR UPDATE` + trigger notifikasi (`reference_type: 'COUNSELING_APPOINTMENT'`, skip aman jika `user_id IS NULL`). |
+| `POST` | `/api/v1/appointments` | `ADMIN`, `COUNSELOR` (own), `STUDENT` (own) | **Dilindungi 3 lapis anti-spam**. **Anti-IDOR:** jika pembuat `STUDENT`, `student_id` diambil dari `req.user` (`actorStudentId`, bukan body); jika pembuat `COUNSELOR`, `counselor_id` di-set ke `actorTeacherId` (bukan body). Validasi `end_time > start_time` & **overlap check** dengan advisory lock pada `(counselor_id, appointment_date)` untuk status aktif (`SCHEDULED`, `CONFIRMED`): kondisi bentrok `existing.start_time < new.end_time AND existing.end_time > new.start_time` → `409 SCHEDULE_CONFLICT`. Trigger notifikasi (`reference_type: 'COUNSELING_APPOINTMENT'`, `reference_id: appointment.id`) ke `teachers.user_id` (bila dibuat `STUDENT`) atau `students.user_id` (bila dibuat `COUNSELOR`/`ADMIN`); skip aman jika target `user_id IS NULL`. |
+| `PATCH` | `/api/v1/appointments/:id` | `ADMIN`, `COUNSELOR` (own) | Reschedule tanggal/jam (wajib ulangi overlap check; `counselor_id` hanya boleh diubah oleh `ADMIN`) + trigger notifikasi (`reference_type: 'COUNSELING_APPOINTMENT'`, `reference_id: appointment.id`, skip aman jika target `user_id IS NULL`). |
+| `PATCH` | `/api/v1/appointments/:id/status` | `ADMIN`, `COUNSELOR` (own), `STUDENT` (own, cancel only) | Validasi state machine janji temu (Bagian 5.2) dengan row lock `FOR UPDATE` + trigger notifikasi (`reference_type: 'COUNSELING_APPOINTMENT'`, `reference_id: appointment.id`, skip aman jika target `user_id IS NULL`). |
 | `GET` | `/api/v1/notifications` | All Auth (own only) | Paginated (`page`, `limit`), filter `?is_read=false`, urut `create_at DESC`; bentuk `meta`: `{ page, limit, total, totalPages, unreadCount }`. Nilai baku `reference_type`: `'COUNSELING_CASE' \| 'COUNSELING_APPOINTMENT' \| 'COUNSELING_FOLLOWUP'`, `reference_id`: ID `string` terkait, `title` ringkas (maks 200 char, misal `"Kasus Baru Ditugaskan"` / `"Janji Temu Dikonfirmasi"`), `message` deskriptif tanpa konten rahasia. |
 | `PATCH` | `/api/v1/notifications/:id/read` | All Auth (own only) | Set `is_read = true`, `read_at = NOW()`. |
 | `PATCH` | `/api/v1/notifications/read-all` | All Auth (own only) | Tandai seluruh notifikasi milik user aktif sebagai terbaca. |
@@ -313,11 +324,11 @@ stateDiagram-v2
 ### Slice 5 — Sessions, Confidential Notes, Followups & Attachments (`src/modules/cases/` atau sub-modul)
 | Method | Endpoint | Role | Deskripsi & Catatan Penting |
 | :---: | :--- | :--- | :--- |
-| `GET` / `POST` | `/api/v1/cases/:caseId/sessions` | Read: `ADMIN`, `COUNSELOR` (own), `HOMEROOM_TEACHER` (DTO metadata saja); Write: `ADMIN`, `COUNSELOR` (own) | `session_number` auto-increment aman konkurensi per kasus (`> 0`). `counselor_id` di-set dari sesi untuk `COUNSELOR`. Untuk `HOMEROOM_TEACHER`, query hanya memproyeksikan field metadata (Bagian 3.4, tanpa `discussion` & `result`). Membuat sesi pertama pada kasus `OPEN` memindahkan status ke `IN_PROGRESS` dalam 1 transaksi. |
+| `GET` / `POST` | `/api/v1/cases/:caseId/sessions` | Read: `ADMIN`, `COUNSELOR` (own), `HOMEROOM_TEACHER` (DTO metadata saja); Write: `ADMIN`, `COUNSELOR` (own) | `session_number` auto-increment aman konkurensi per kasus (`> 0`). `counselor_id` di-set dari `req.user` (konteks autentikasi) untuk `COUNSELOR`. Untuk `HOMEROOM_TEACHER`, query hanya memproyeksikan field metadata (Bagian 3.4, tanpa `discussion` & `result`). Membuat sesi pertama pada kasus `OPEN` memindahkan status ke `IN_PROGRESS` dalam 1 transaksi. |
 | `PATCH` / `DELETE` | `/api/v1/sessions/:id` | `ADMIN`, `COUNSELOR` (own) | Update/soft-delete sesi konseling (cek relasi aktif sesuai Bagian 7). |
-| `GET` / `POST` | `/api/v1/cases/:caseId/notes` | Read: sesuai Bagian 3.3; Write: `ADMIN` (policy), `COUNSELOR` (own) | `is_confidential` default `true`; `counselor_id` di-set dari sesi untuk `COUNSELOR`. Untuk `HOMEROOM_TEACHER` (dan `ADMIN` saat policy `false`), wajib query via `CounselingNote.scope('publicOnly')`. |
+| `GET` / `POST` | `/api/v1/cases/:caseId/notes` | Read: sesuai Bagian 3.3; Write: `ADMIN` (policy), `COUNSELOR` (own) | `is_confidential` default `true`; `counselor_id` di-set dari `req.user` (konteks autentikasi) untuk `COUNSELOR`. Untuk `HOMEROOM_TEACHER` (dan `ADMIN` saat policy `false`), wajib query via `CounselingNote.scope('publicOnly')`. |
 | `PATCH` / `DELETE` | `/api/v1/notes/:id` | `ADMIN` (policy), `COUNSELOR` (own) | Edit/soft-delete catatan (mematuhi Bagian 3.3). |
-| `GET` / `POST` | `/api/v1/cases/:caseId/followups` | Read: `ADMIN`, `COUNSELOR` (own), `HOMEROOM_TEACHER` (scoped); Write: `ADMIN`, `COUNSELOR` (own) | Mencatat tindak lanjut & `next_followup_date`; `counselor_id` di-set dari sesi untuk `COUNSELOR`. |
+| `GET` / `POST` | `/api/v1/cases/:caseId/followups` | Read: `ADMIN`, `COUNSELOR` (own), `HOMEROOM_TEACHER` (scoped); Write: `ADMIN`, `COUNSELOR` (own) | Mencatat tindak lanjut & `next_followup_date`; `counselor_id` di-set dari `req.user` (konteks autentikasi) untuk `COUNSELOR`. Trigger notifikasi (`reference_type: 'COUNSELING_FOLLOWUP'`, `reference_id: followup.id`) ke `teachers.user_id` milik konselor kasus apabila dibuat oleh `ADMIN` untuk konselor lain (skip aman jika `teachers.user_id IS NULL`). |
 | `PATCH` / `DELETE` | `/api/v1/followups/:id` | `ADMIN`, `COUNSELOR` (own) | Update evaluasi / `is_completed` / soft-delete. |
 | `GET` / `POST` | `/api/v1/cases/:caseId/attachments` | `ADMIN`, `COUNSELOR` (own) | `multipart/form-data`, rate limit `10 upload / 10 menit`, maks ukuran `5 MB`, whitelist MIME + verifikasi *magic bytes* (PDF, PNG, JPEG; khusus **DOCX** wajib verifikasi struktur OOXML `[Content_Types].xml` & `word/document.xml`, bukan hanya magic bytes ZIP). Sanitasi `file_name` asli (hapus path separator, control char, CR/LF, kutip ganda; maks 255 char), simpan nama fisik via `crypto.randomUUID()` di folder non-publik, dan **jangan pernah** kembalikan `file_path` fisik di response JSON. `HOMEROOM_TEACHER` & `STUDENT` ditolak `403`. |
 | `GET` | `/api/v1/attachments/:id/download` | `ADMIN`, `COUNSELOR` (own) | Endpoint terproteksi (anti-IDOR), set `Content-Disposition: attachment` (nama file tersanitasi RFC 5987) & `X-Content-Type-Options: nosniff`. |

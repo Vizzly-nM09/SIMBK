@@ -122,10 +122,11 @@ flowchart TD
     H --> I["Request ke Protected Endpoint"]
     I --> J{"Cek Access JWT Valid?"}
     J -- Expired --> K["Frontend panggil POST /auth/refresh"]
-    K --> K1{"Token valid & belum di-revoke?"}
-    K1 -- "Sudah di-revoke / Reuse" --> K2["Revoke seluruh family_id, Return 401 TOKEN_REUSE_DETECTED"]
-    K1 -- "Invalid / Expired" --> L["Redirect ke /login"]
-    K1 -- "Valid & User Aktif" --> K3["Revoke token lama + Rotate token baru"]
+    K --> K1{"Cek refresh_tokens FOR UPDATE & users FOR SHARE"}
+    K1 -- "Rotasi paralel <= 10 detik" --> K4["Return 401 TOKEN_ROTATED tanpa mencabut family_id"]
+    K1 -- "Revoked / Reuse > 10 detik" --> K2["Revoke seluruh family_id, Return 401 TOKEN_REUSE_DETECTED"]
+    K1 -- "Tidak ada / Expired / User non-aktif" --> L["Hapus cookie, Return 401 -> Redirect ke /login"]
+    K1 -- "Aktif & User Valid" --> K3["Revoke token lama + Rotate token baru"]
     K3 --> G
     J -- Valid --> M{"Cek Role & Resource Ownership Anti-IDOR"}
     M -- Ditolak --> M1["Return 403 Forbidden"]
